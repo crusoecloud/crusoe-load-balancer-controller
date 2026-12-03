@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
 
 	clientauth "github.com/crusoecloud/client-go/auth"
 	"github.com/prometheus/client_golang/prometheus"
@@ -46,6 +47,10 @@ func (c Credentials) HasHMAC() bool {
 	return c.AccessKey != "" && c.SecretKey != ""
 }
 
+// clusterIDLabel carries Credentials.ClusterID on every auth metric, so a noisy
+// series can be traced to the cluster it comes from.
+const clusterIDLabel = "cluster_id"
+
 // saAuthSuccessTotal counts requests the service account token authenticated
 // successfully, labelled by cluster. It is the denominator the fallback counter
 // needs: fallback_total staying at zero only means "safe to remove HMAC" when
@@ -56,7 +61,7 @@ func (c Credentials) HasHMAC() bool {
 var saAuthSuccessTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "crusoe_lb_controller_sa_auth_success_total",
 	Help: "Crusoe API requests authenticated with the service account token (JWT).",
-}, []string{"cluster_id"})
+}, []string{clusterIDLabel})
 
 // saFallbackTotal counts requests that were retried with the HMAC keys after the
 // service account token was rejected. Per the IAM SA RFC, this metric going
@@ -68,20 +73,36 @@ var saAuthSuccessTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 var saFallbackTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "crusoe_lb_controller_sa_auth_fallback_total",
 	Help: "Requests that fell back to HMAC key auth after service account auth was rejected.",
-}, []string{"cluster_id", "reason"})
+}, []string{clusterIDLabel, "reason"})
+
+// saTokenRefreshTotal counts cached service account tokens dropped because the
+// API answered 401 to them. The oauth2 layer otherwise serves a cached token
+// until expires_in runs out, so without the drop a mid-lifetime revocation
+// (service account disabled, secret rotated, signing key rotated away) poisons
+// every request for up to the token's remaining lifetime. A non-zero rate here
+// outside planned credential rotations is worth investigating.
+//
+//nolint:gochecknoglobals // prometheus collectors are registered once, process-wide
+var saTokenRefreshTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "crusoe_lb_controller_sa_token_refresh_total",
+	Help: "Cached service account tokens dropped and refetched after the API rejected one as unauthenticated (401).",
+}, []string{clusterIDLabel})
 
 //nolint:gochecknoinits // controller-runtime's documented pattern for registering custom metrics
 func init() {
-	metrics.Registry.MustRegister(saAuthSuccessTotal, saFallbackTotal)
+	metrics.Registry.MustRegister(saAuthSuccessTotal, saFallbackTotal, saTokenRefreshTotal)
 }
 
 // NewAPIHTTPClient returns the http.Client every Crusoe API call goes through,
 // choosing the authentication the configured credentials allow:
 //
-//   - service account only: JWT bearer auth, refreshed automatically before expiry
+//   - service account only: JWT bearer auth, refreshed automatically before
+//     expiry; a 401 from the API drops the cached token and retries once with
+//     a freshly fetched one (see renewingTransport)
 //   - HMAC keys only: request signing, as before service accounts existed
-//   - both: JWT first; a request the API rejects as unauthenticated (401/403) is
-//     replayed once with the HMAC signature, counting saFallbackTotal
+//   - both: JWT first, with the same 401 refresh-and-retry; a request still
+//     rejected as unauthenticated (401/403) after that is replayed with the
+//     HMAC signature, counting saFallbackTotal
 //
 // ctx is captured by the token source for its background refreshes, so pass a
 // process-lifetime context, not a request-scoped one.
@@ -90,25 +111,40 @@ func NewAPIHTTPClient(ctx context.Context, creds Credentials) (*http.Client, err
 		return NewHTTPClient(creds.AccessKey, creds.SecretKey), nil
 	}
 
-	saCfg, err := clientauth.NewServiceAccountConfig(ctx, creds.ClientID, creds.ClientSecret, creds.TokenURL, creds.Audience)
+	// rebuild returns a fresh service account transport, with an empty token
+	// cache. Re-running the constructor is the one supported way to drop the
+	// token client-go's oauth2 layer caches: the token source itself is buried
+	// inside the returned client and exposes no invalidation.
+	rebuild := func() (http.RoundTripper, error) {
+		saCfg, err := clientauth.NewServiceAccountConfig(ctx, creds.ClientID, creds.ClientSecret, creds.TokenURL, creds.Audience)
+		if err != nil {
+			return nil, err //nolint:wrapcheck // the config error already names what was rejected
+		}
+
+		return saCfg.HTTPClient.Transport, nil
+	}
+
+	initial, err := rebuild()
 	if err != nil {
-		return nil, err //nolint:wrapcheck // the config error already names what was rejected
+		return nil, err
+	}
+
+	saTransport := saLoggingTransport{
+		inner: &renewingTransport{
+			current:   initial,
+			rebuild:   rebuild,
+			clusterID: creds.ClusterID,
+		},
+		clientID:  creds.ClientID,
+		clusterID: creds.ClusterID,
 	}
 
 	if !creds.HasHMAC() {
-		return &http.Client{Transport: saLoggingTransport{
-			inner:     saCfg.HTTPClient.Transport,
-			clientID:  creds.ClientID,
-			clusterID: creds.ClusterID,
-		}}, nil
+		return &http.Client{Transport: saTransport}, nil
 	}
 
 	return &http.Client{Transport: &fallbackTransport{
-		primary: saLoggingTransport{
-			inner:     saCfg.HTTPClient.Transport,
-			clientID:  creds.ClientID,
-			clusterID: creds.ClusterID,
-		},
+		primary:   saTransport,
 		fallback:  NewAuthenticatingTransport(nil, creds.AccessKey, creds.SecretKey),
 		clusterID: creds.ClusterID,
 	}}, nil
@@ -138,6 +174,100 @@ func (t saLoggingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 
 	//nolint:wrapcheck // transport errors are forwarded untouched, like every RoundTripper
 	return resp, err
+}
+
+// renewingTransport sends requests through the service account transport and,
+// when the API answers 401, swaps that transport for a freshly built one —
+// dropping the token the oauth2 layer caches until expiry — and retries the
+// request once with the new token.
+//
+// Without the swap, a token the API stops accepting mid-lifetime (the service
+// account revoked, its secret rotated with outstanding tokens invalidated, the
+// auth server's signing key rotated away) poisons every request until
+// expires_in runs out: an SA-only installation loses every load balancer
+// operation for up to the token's remaining lifetime, and a dual-credential one
+// pays a doubled round trip per request.
+//
+// Only a 401 drops the token. A 403 means the API accepted who the token says
+// we are and refused the role, so a fresh token would change nothing; caching
+// through it is correct. A token-exchange error never reaches here — the oauth2
+// layer caches only successful exchanges, so there is nothing to drop.
+type renewingTransport struct {
+	// rebuild returns a fresh service account transport with an empty token
+	// cache. It re-runs configuration already validated at construction time,
+	// so a failure means the world changed underneath; the old transport then
+	// stays in place and the next 401 tries again.
+	rebuild   func() (http.RoundTripper, error)
+	clusterID string
+
+	mu      sync.Mutex
+	current http.RoundTripper
+}
+
+func (t *renewingTransport) transport() http.RoundTripper {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return t.current
+}
+
+// renew swaps in a fresh transport unless another request already did: used is
+// compared against current so N concurrent 401s cause one rebuild, not N. The
+// boolean reports whether the returned transport differs from used, i.e.
+// whether a retry could see a different outcome.
+func (t *renewingTransport) renew(used http.RoundTripper) (http.RoundTripper, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.current != used {
+		return t.current, true
+	}
+
+	fresh, err := t.rebuild()
+	if err != nil {
+		log.Log.WithName("crusoe-auth").Error(err,
+			"failed to rebuild the service account transport, keeping the rejected token",
+			"clusterID", t.clusterID)
+
+		return t.current, false
+	}
+	t.current = fresh
+
+	return fresh, true
+}
+
+func (t *renewingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Clone before the first attempt: a consumed body can only be replayed
+	// through GetBody.
+	retry, retryable := cloneForRetry(req)
+
+	used := t.transport()
+	resp, err := used.RoundTrip(req)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		//nolint:wrapcheck // transport errors are forwarded untouched, like every RoundTripper
+		return resp, err
+	}
+
+	// 401: the API did not accept the token at all. Drop the cache so the next
+	// exchange fetches a fresh token, and retry this request once with it.
+	saTokenRefreshTotal.WithLabelValues(t.clusterID).Inc()
+	log.Log.WithName("crusoe-auth").Info(
+		"Crusoe API rejected the service account token (401), dropping the cached token",
+		"method", req.Method, "path", req.URL.Path, "clusterID", t.clusterID,
+	)
+
+	fresh, renewed := t.renew(used)
+	if !renewed || !retryable {
+		// Nothing new to try, or a streaming body that cannot be re-read;
+		// surface the rejection as-is. The dropped cache still helps the next
+		// request.
+		return resp, nil
+	}
+
+	_ = resp.Body.Close()
+
+	//nolint:wrapcheck // transport errors are forwarded untouched, like every RoundTripper
+	return fresh.RoundTrip(retry)
 }
 
 // fallbackTransport sends every request with the service account token and
